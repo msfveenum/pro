@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+D=.devcontainer
+mkdir -p $D/docker $D/scripts
+
+# ---------- devcontainer.json ----------
+cat > $D/devcontainer.json <<'EOF'
+{
+  "name": "Kali Linux Rolling - Full Windows Lab",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "workspace",
+  "runServices": ["docker"],
+  "workspaceFolder": "/workspace",
+  "remoteUser": "root",
+  "shutdownAction": "stopCompose",
+  "init": true,
+  "forwardPorts": [6080, 3389, 2222, "docker:8787"],
+  "portsAttributes": {
+    "6080": { "label": "Windows noVNC Console", "onAutoForward": "openBrowser", "visibility": "private" },
+    "3389": { "label": "Windows RDP", "onAutoForward": "notify", "visibility": "private" },
+    "2222": { "label": "SSH", "onAutoForward": "notify", "visibility": "private" },
+    "docker:8787": { "label": "ARTeX Web Console", "onAutoForward": "openBrowser", "visibility": "private" }
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "postStartCommand": "bash .devcontainer/scripts/ollama-autostart.sh",
+  "features": { "ghcr.io/devcontainers/features/sshd:1": {} },
+  "remoteEnv": {
+    "VM_RAM": "${localEnv:VM_RAM:8192}",
+    "VM_CPUS": "${localEnv:VM_CPUS:2}",
+    "VNC_PORT": "${localEnv:VNC_PORT:6080}"
+  },
+  "hostRequirements": { "cpus": 2, "memory": "8gb", "storage": "32gb" },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-azuretools.vscode-docker",
+        "timonwong.shellcheck",
+        "redhat.vscode-yaml",
+        "eamodio.gitlens"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash",
+        "files.eol": "\n"
+      }
+    }
+  }
+}
+EOF
+
+# ---------- Dockerfile ----------
+cat > $D/Dockerfile <<'EOF'
+FROM kalilinux/kali-rolling
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TERM=xterm-256color
+ENV PATH="/opt/lab/bin:${PATH}"
+
+LABEL org.opencontainers.image.title="Kali Rolling Windows Lab" \
+      org.opencontainers.image.description="Kali dev container with QEMU Windows Server lab and DinD tooling" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    kali-linux-headless \
+    docker-compose docker-buildx \
+    git git-lfs curl wget ca-certificates tar openssl \
+    nodejs npm \
+    openssh-client jq nano vim sudo \
+    iproute2 iputils-ping net-tools dnsutils \
+    python3 python3-pip python3-venv \
+    qemu-system-x86 qemu-utils ovmf \
+    novnc websockify \
+    procps psmisc file socat \
+    bash-completion \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Docker CLI (DinD client), arch-aware
+RUN ARCH="$(uname -m)" \
+    && curl -fsSL "https://download.docker.com/linux/static/stable/${ARCH}/docker-28.5.2.tgz" -o /tmp/docker.tgz \
+    && tar -xzf /tmp/docker.tgz -C /tmp \
+    && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+    && rm -rf /tmp/docker /tmp/docker.tgz \
+    && docker --version
+
+RUN mkdir -p /vmdata /opt/lab
+WORKDIR /workspace
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD bash -c 'command -v qemu-system-x86_64 >/dev/null && command -v websockify >/dev/null' || exit 1
+
+CMD ["sleep", "infinity"]
+EOF
+
+# ---------- KVM passthrough only if present ----------
+KVM=""
+if [ -e /dev/kvm ]; then
+  KVM=$'    devices:\n      - /dev/kvm:/dev/kvm'
+else
+  echo "[!] /dev/kvm not found, skipping passthrough (QEMU will use slow TCG)"
+fi
+
+# ---------- docker-compose.yml ----------
+cat > $D/docker-compose.yml <<EOF
+services:
+  workspace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ..:/workspace:cached
+      - dind-socket:/dind-sock
+      - win2025-data:/vmdata
+    command: sleep infinity
+    init: true
+    stop_grace_period: 30s
+${KVM}
+    depends_on:
+      docker:
+        condition: service_healthy
+    environment:
+      DOCKER_HOST: unix:///dind-sock/docker.sock
+      DOCKER_TLS_CERTDIR: ""
+      VM_RAM: "\${VM_RAM:-8192}"
+      VM_CPUS: "\${VM_CPUS:-2}"
+      VNC_PORT: "\${VNC_PORT:-6080}"
+      ARTEX_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "127.0.0.1:\${VNC_PORT:-6080}:6080"
+      - "127.0.0.1:\${RDP_HOST_PORT:-3389}:\${RDP_HOST_PORT:-3389}"
+      - "127.0.0.1:2222:2222"
+
+  docker:
+    image: docker:dind
+    privileged: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    command:
+      - dockerd
+      - --host=unix:///dind-sock/docker.sock
+    volumes:
+      - docker-data:/var/lib/docker
+      - containerd-data:/var/lib/containerd
+      - dind-socket:/dind-sock
+      - ..:/workspace:cached
+      - ./docker/daemon.json:/etc/docker/daemon.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "DOCKER_HOST=unix:///dind-sock/docker.sock docker info"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  docker-data:
+  containerd-data:
+  dind-socket:
+  win2025-data:
+EOF
+
+# ---------- daemon.json (must be a file) ----------
+[ -d $D/docker/daemon.json ] && rmdir $D/docker/daemon.json
+[ -f $D/docker/daemon.json ] || echo '{}' > $D/docker/daemon.json
+
+# ---------- stubs for referenced scripts (never overwrite) ----------
+[ -f $D/post-create.sh ] || printf '#!/usr/bin/env bash\nset -e\necho "post-create done"\n' > $D/post-create.sh
+[ -f $D/scripts/ollama-autostart.sh ] || printf '#!/usr/bin/env bash\nexit 0\n' > $D/scripts/ollama-autostart.sh
+chmod +x $D/post-create.sh $D/scripts/*.sh
+
+# ---------- commit ----------
+git add -A && git commit -m "configure kali dind lab" && git push || true
+
+echo "Done. Rebuild: gh codespace rebuild  (or Ctrl+Shift+P > Codespaces: Rebuild Container)"
+echo "Verify: docker info | grep -i 'server version'; ls -l /dev/kvm"

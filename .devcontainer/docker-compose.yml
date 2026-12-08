@@ -1,0 +1,57 @@
+services:
+  workspace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ..:/workspace:cached
+      - dind-socket:/dind-sock
+      - win2025-data:/vmdata
+    command: sleep infinity
+    init: true
+    stop_grace_period: 30s
+    devices:
+      - /dev/kvm:/dev/kvm
+    depends_on:
+      docker:
+        condition: service_healthy
+    environment:
+      DOCKER_HOST: unix:///dind-sock/docker.sock
+      DOCKER_TLS_CERTDIR: ""
+      VM_RAM: "${VM_RAM:-8192}"
+      VM_CPUS: "${VM_CPUS:-2}"
+      VNC_PORT: "${VNC_PORT:-6080}"
+      ARTEX_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "127.0.0.1:${VNC_PORT:-6080}:6080"
+      - "127.0.0.1:${RDP_HOST_PORT:-3389}:${RDP_HOST_PORT:-3389}"
+      - "127.0.0.1:2222:2222"
+
+  docker:
+    image: docker:dind
+    privileged: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    command:
+      - dockerd
+      - --host=unix:///dind-sock/docker.sock
+    volumes:
+      - docker-data:/var/lib/docker
+      - containerd-data:/var/lib/containerd
+      - dind-socket:/dind-sock
+      - ..:/workspace:cached
+      - ./docker/daemon.json:/etc/docker/daemon.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "DOCKER_HOST=unix:///dind-sock/docker.sock docker info"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  docker-data:
+  containerd-data:
+  dind-socket:
+  win2025-data:
